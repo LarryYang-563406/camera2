@@ -1,0 +1,660 @@
+/ 處理設備旋轉後重新設定畫面
+async function initScreen() {
+  console.log('initScreen start')
+  isLoading.value = true
+  
+  showImage.value = await waitForImageLoad(srcImage.value) // 等待圖片載入 重設圖片容器寬高
+  await nextTick() // 等待渲染
+  await updateCropBoxSize() // 更新裁切框位置
+  await new Promise((res) => setTimeout(res, 50))// 可修正iPad跑版
+  await initCropBox(srcImage.value) // 初始裁切框
+  syncCropImage(cropBoxSize.left, cropBoxSize.top) // 更新裁切框圖片位置
+  degree = 0 // 重設旋轉角度
+
+  isLoading.value = false
+  console.log('initScreen done.')
+}
+
+// 等待瀏覽器視窗固定
+const waitForViewportStable = () => {
+  return new Promise<void>((resolve) => {
+    let lastHeight = window.visualViewport?.height || window.innerHeight
+    let stableCount = 0
+    const interval = setInterval(() => {
+      const current = window.visualViewport?.height || window.innerHeight
+        /** 比較最後兩次高度，若小於1則表示瀏覽器高度已固定。不能直接使用===0，因為(e.g. 852.0001 → 851.9997). */
+      if (Math.abs(current - lastHeight) < 1) {
+        stableCount++
+        if (stableCount >= 3) { // 比較3次都相同則完成
+          clearInterval(interval)
+          clearInterval(timeout)
+          console.log('[2025.11.06] waitForViewportStable success')
+          resolve()
+        }
+      } else {
+        stableCount = 0
+        lastHeight = current
+      }
+    }, 150)
+
+    // 設定2秒後一定完成，避免interval比較無法完成
+    const timeout = setTimeout(() => {
+      clearInterval(interval)
+      console.warn('[2025.11.06] waitForViewportStable fail')
+      resolve()
+    }, 2000)
+  })
+}
+
+// 調整內容高度符合viewport 或 內容高
+const adjustContentHeight = () => {
+  const cardbody = cardbodyRef.value
+  const content = contentRef.value
+  if (cardbody && content) {
+    const viewportHeight = window.visualViewport ? window.visualViewport.height : window.innerHeight // 不要browser的navigatebar高度
+    const contentHeight = content.offsetHeight
+    // 若內容比視窗高，就用內容高度，否則用視窗高度
+    // cardbody.style.height = Math.max(contentHeight, viewportHeight - 150) + 'px'
+    // 不使用內容高度
+    cardbody.style.height = (viewportHeight - 150) + 'px'
+
+    console.log('window.innerHeight ', window.innerHeight )
+    console.log('>>>>viewportHeight: ', viewportHeight)
+    // console.log('>>>>contentHeight: ', contentHeight)
+    // console.log('>>>cardbody.style.height: ', cardbody.style.height)
+  }
+}
+
+// 讓畫面重新置頂
+function waitForScrollToTop(timeout = 2000): Promise<void> {
+  return new Promise((resolve) => {
+    const startTime = performance.now()
+
+    // 滾動畫面至document上方
+    window.scrollTo({ top: 0, left: 0, behavior: 'auto' })
+    ;(document.scrollingElement || document.documentElement).scrollTo(0, 0)
+
+    // TODO 滾動完畢才往下做
+    // 如果沒有滾到置頂，滾至上方element
+    if(window.scrollY!== 0){
+      // 強制滾動到頁面最上方的元素
+      const element = document.getElementById('top') // 設置頁面頂部的標籤 id
+      if (element) {
+        element.scrollIntoView({ behavior: 'smooth' })
+        console.log('Scroll to top element')
+      } 
+    }
+
+    function check() {
+      const elapsed = performance.now() - startTime
+      const y = window.visualViewport?.offsetTop ?? window.scrollY ?? 0;
+      console.log(`[2025.11.06] waitForScrollToTop window.visualViewport:${window.visualViewport},window.scrollY:${window.scrollY},y:${y}`)
+      if (y === 0 ){
+        console.log('[2025.11.06] waitForScrollToTop success in', elapsed, 'ms')
+        resolve()
+      }else if ( elapsed > timeout) {
+        console.warn('[2025.11.06] waitForScrollToTop failed or timed out y: ', y )
+        resolve()
+      } 
+      else {
+        requestAnimationFrame(check)
+      }
+    }
+    requestAnimationFrame(check)
+  })
+}
+
+// // 等待圖片載入 重設圖片容器寬高
+function waitForImageLoad(image: string) {
+  return new Promise<string>((resolve) => {
+    const img = new Image()
+    if (!img) {
+      resolve('')
+      return
+    }
+    if (img.complete && img.naturalWidth !== 0) {
+      resolve('')
+    } else {
+      img.onload = () => {
+        // 改變父容器style,讓圖檔的寬或高撐滿 // 但會讓裁切框比圖檔寬高大
+        if (contentRef.value && imageContainerRef.value && showImageRef.value) {
+          const style = window.getComputedStyle(showImageRef.value)
+          const maxImageWidthStr = style.getPropertyValue('max-width')
+          let maxImageWidth = Infinity
+          if (maxImageWidthStr !== 'none') {
+            maxImageWidth = parseFloat(maxImageWidthStr) // removes 'px'
+          }
+          const contentWidth = Math.min(contentRef.value.offsetWidth, maxImageWidth)
+
+          // console.log('waitForImage: ',  img.naturalWidth , img.naturalHeight, contentWidth  , contentRef.value.offsetHeight )
+          // console.log('waitForImage: ',  img.naturalWidth  / img.naturalHeight , contentWidth  / contentRef.value.offsetHeight )
+          if (img.naturalWidth / img.naturalHeight > contentWidth / contentRef.value.offsetHeight) {
+            showImageRef.value.style.width = '100%'
+            showImageRef.value.style.height = 'auto'
+          } else {
+            showImageRef.value.style.width = 'auto'
+            showImageRef.value.style.height = '100%'
+          }
+        }
+        resolve(image)
+      }
+      img.onerror = () => resolve('')
+    }
+    img.src = image
+  })
+}
+
+// 更新裁切框位置等於原圖檔位置
+async function updateCropBoxSize() {
+  if (!showImageRef.value) return
+  const rect = showImageRef.value.getBoundingClientRect()
+  console.log(`updateCropBoxSize window.scrollX: ${window.scrollX}, window.scrollY:${window.scrollY}`)
+  console.log(`updateCropBoxSize rect.left: ${rect.left}, rect.top:${rect.top}`)
+  cropBoxSize.left = rect.left + window.scrollX
+  cropBoxSize.top = rect.top + window.scrollY//  + window.scrollY 嘗試解決部分iPhone 無法scroll to top的問題
+  cropBoxSize.width = rect.width
+  cropBoxSize.height = rect.height
+
+  // console.log('showImageRef', rect)
+  console.log('cropBoxSize',  cropBoxSize.left,  cropBoxSize.top, cropBoxSize.width, cropBoxSize.height)
+}
+
+// 更新裁切框內圖片位置
+const syncCropImage = (cropLeft: number, cropTop: number) => {
+  
+  if (!cropImgRef.value || !imageContainerRef.value || !showImageRef.value) return
+  
+  const showImageRect = showImageRef.value.getBoundingClientRect()
+  // const cropImgRect = cropImgRef.value.getBoundingClientRect()
+
+  const leftInContainer = showImageRect.left - cropLeft + window.scrollX
+  const topInContainer  = showImageRect.top - cropTop + window.scrollY
+
+  // console.log(
+  //   'syncCropImage',
+  //   'left top',
+  //   showImageRect.left,
+  //   showImageRect.top,
+  //   leftInContainer,
+  //   topInContainer,
+  // )
+
+  cropImgRef.value.style.width = `${showImageRect.width}px`
+  cropImgRef.value.style.height = `${showImageRect.height}px`
+
+  cropImgRef.value.style.transformOrigin = 'top left'
+  cropImgRef.value.style.transform = `translate(${leftInContainer - 1}px, ${topInContainer - 1}px)`
+}
+
+
+
+// 取得相機的方向
+function handleOrientationChange() {
+  if (window.matchMedia('(orientation: portrait)').matches || window.innerWidth < 1280) {
+    cameraDirection.value = 'Vertical'
+    console.log('handleOrientationChange Portrait:', cameraDirection.value, window.innerWidth)
+  } else {
+    cameraDirection.value = 'Horizontal'
+    console.log('handleOrientationChange Landscape:', cameraDirection.value, window.innerWidth)
+  }
+}
+
+// 從session 取得 正反OCR資料; 紀錄OCR錯誤次數
+const getOCRDataFromSession = () => {
+  let CUS_1_FRONT_ocrReturnData = sessionStorage.getItem('CUS_1_FRONT-ocrReturnData') ?? ''
+  let CUS_1_BACK_ocrReturnData = sessionStorage.getItem('CUS_1_BACK-ocrReturnData') ?? ''
+
+  if (CUS_1_FRONT_ocrReturnData) {
+    let frontOCRData = JSON.parse(CUS_1_FRONT_ocrReturnData)
+    ocrFrontStatusCode.value = frontOCRData.ocrFrontStatusCode
+    ocrFrontStatusCodeCount.value = Number(frontOCRData.ocrFrontStatusCodeCount)
+    ocrFrontFailCount.value = Number(frontOCRData.ocrFrontFailCount)
+  }
+  if (CUS_1_BACK_ocrReturnData) {
+    let backOCRData = JSON.parse(CUS_1_BACK_ocrReturnData)
+    ocrBackStatusCode.value = backOCRData.ocrBackStatusCode
+    ocrBackStatusCodeCount.value = Number(backOCRData.ocrBackStatusCodeCount)
+    ocrBackFailCount.value = Number(backOCRData.ocrBackFailCount)
+  }
+}
+
+const cropBoxSize = reactive({
+  width: 0,
+  height: 0,
+  top: 0,
+  left: 0,
+})
+
+const resizing = ref(false)
+const direction = ref('')
+let startX = 0,
+  startY = 0,
+  startWidth = 0,
+  startHeight = 0,
+  startTop = 0,
+  startLeft = 0
+
+const cardStyle = computed(() => ({
+  width: cropBoxSize.width + 'px',
+  height: cropBoxSize.height + 'px',
+  top: cropBoxSize.top + 'px',
+  left: cropBoxSize.left + 'px',
+  position: 'absolute',
+}))
+
+function startResize(e: PointerEvent, dir: string) {
+  console.log('>>>startResize e dir: ', e, dir)
+
+  e.preventDefault()
+  resizing.value = true
+  direction.value = dir
+
+  startX = e.clientX
+  startY = e.clientY
+  startWidth = cropBoxSize.width
+  startHeight = cropBoxSize.height
+  startTop = cropBoxSize.top
+  startLeft = cropBoxSize.left
+
+  // Capture the pointer so you keep getting events even if pointer leaves the element
+  ;(e.target as HTMLElement).setPointerCapture(e.pointerId)
+
+  document.addEventListener('pointermove', onPointerMove)
+  document.addEventListener('pointerup', stopResize)
+  document.addEventListener('pointercancel', stopResize)
+}
+
+function stopResize(e?: PointerEvent) {
+
+  resizing.value = false
+  document.removeEventListener('pointermove', onPointerMove)
+  document.removeEventListener('pointerup', stopResize)
+  document.removeEventListener('pointercancel', stopResize)
+}
+
+function onPointerMove(e: PointerEvent) {
+  // console.log('>>>onPointerMove !')
+  if (!resizing.value) return
+
+  if (!showImageRef.value || !cropImgRef.value) return
+  let updatedX = false
+  let updatedY = false
+
+  const dx = e.clientX - startX
+  const dy = e.clientY - startY
+  // console.log('>>>onMouseMove startX dx:', startX, dx)
+  // console.log('>>>onMouseMove startY dy:', startY, dy)
+  if (direction.value.includes('right')) {
+    let newWidth = startWidth + dx
+    if (
+      newWidth > 50 &&
+      cropBoxSize.left + newWidth <= showImageRef.value.offsetLeft + showImageRef.value.width
+    ) {
+      cropBoxSize.width = newWidth
+    } else if (newWidth > showImageRef.value.width - startLeft + showImageRef.value.offsetLeft){// 超出right 則將裁切框右border高對齊圖檔右border
+      cropBoxSize.width = showImageRef.value.width - startLeft + showImageRef.value.offsetLeft
+      updatedX = true
+    }
+  }
+
+  if (direction.value.includes('left')) {
+    let newWidth = startWidth - dx
+    let newLeft = startLeft + dx
+    if (
+      newWidth <= showImageRef.value.width &&
+      newWidth > 50 &&
+      newLeft >= showImageRef.value.offsetLeft
+    ) {
+      cropBoxSize.width = newWidth
+      cropBoxSize.left = newLeft
+      updatedX = true
+    } else if (newLeft < showImageRef.value.offsetLeft){ // 超出left 則將裁切框左border高對齊圖檔左border
+      cropBoxSize.width = startWidth + startLeft - showImageRef.value.offsetLeft
+      cropBoxSize.left = showImageRef.value.offsetLeft
+      updatedX = true
+    }
+  }
+
+  if (direction.value.includes('bottom')) {
+    let newHeight = startHeight + dy
+    if (
+      newHeight > 50 &&
+      cropBoxSize.top + newHeight < showImageRef.value.offsetTop + showImageRef.value.height
+    ) {
+      cropBoxSize.height = newHeight
+    } else if (newHeight > showImageRef.value.height - startTop + showImageRef.value.offsetTop){ // 超出bottom 則將裁切框下border對齊圖檔下border
+      cropBoxSize.height = showImageRef.value.height - startTop + showImageRef.value.offsetTop
+      updatedY = true
+    }
+  }
+
+  if (direction.value.includes('top')) {
+    let newHeight = startHeight - dy
+    let newTop = startTop + dy
+    if (
+      newHeight <= showImageRef.value.height &&
+      newHeight > 50 &&
+      newTop >= showImageRef.value.offsetTop
+    ) {
+      cropBoxSize.height = newHeight
+      cropBoxSize.top = newTop
+      updatedY = true
+    } else if (newTop < showImageRef.value.offsetTop){ // 超出top 則將裁切框上border高對齊圖檔上border
+      cropBoxSize.height = startHeight + startTop - showImageRef.value.offsetTop
+      cropBoxSize.top = showImageRef.value.offsetTop
+      updatedY = true
+    }
+  }
+
+  // 有更新裁切框，亦更新裁切框圖檔
+  if (updatedX || updatedY) {
+    syncCropImage(cropBoxSize.left, cropBoxSize.top)
+  }
+}
+
+// 裁切圖檔
+const cropImage = () => {
+  if (isCropping.value) return
+  isCropping.value = true
+  isLoading.value = true
+
+  const img = new Image()
+  let imageWidth
+  let imageHeight
+  img.onload = async () => {
+    // 1. 建立canvas元素
+    const canvas = document.createElement('canvas')
+    const ctx = canvas.getContext('2d')
+    if (!ctx || !showImageRef.value || !cropBoxRef.value) return
+
+    // 2. 取得目前準備被裁切的圖檔大小
+    imageWidth = img.naturalWidth
+    imageHeight = img.naturalHeight
+    console.log('原始寬度:', imageWidth)
+    console.log('原始高度:', imageHeight)
+
+    if (!imageWidth || !imageHeight) return
+
+    // 3. showImage容器 在viewport的大小位置
+    const showImageRect = showImageRef.value.getBoundingClientRect()
+    // console.log('>>>>showImageRect: ', showImageRect)
+
+    // 4. 裁切目標區域 在viewport的大小位置
+    const cropBoxRefRect = cropBoxRef.value.getBoundingClientRect()
+    // console.log('>>>>cropBoxRefRect: ', cropBoxRefRect)
+
+    // 5.
+    // 計算 真實檔案大小 和 showImageRect 的比例
+    const realAndShowWidthRatio = imageWidth / showImageRect.width
+    const realAndShowHeightRatio = imageHeight / showImageRect.height
+    // 計算 cropBox 在 imageRect 內的相對座標 換算成實際寬高
+    const sx = (cropBoxRefRect.left - showImageRect.left) * realAndShowWidthRatio
+    const sy = (cropBoxRefRect.top - showImageRect.top) * realAndShowHeightRatio
+    const sw = cropBoxRefRect.width * realAndShowWidthRatio
+    const sh = cropBoxRefRect.height * realAndShowHeightRatio
+
+    // 設定畫布寬高 同 裁切後實際寬高
+    canvas.width = sw
+    canvas.height = sh
+
+    // 擷取  畫面指定區域
+    ctx.drawImage(
+      showImageRef.value, // 原始影像
+      sx, // 來源裁切區域（相對原始影像）
+      sy,
+      sw,
+      sh,
+      0, // 畫到新 canvas 的位置與大小
+      0,
+      sw,
+      sh,
+    )
+    // console.log('>>>drawImage: ', sx, sy, sw, sh)
+    showImage.value = canvas.toDataURL('image/jpeg')
+
+    isLoading.value = false
+    showStartCrop.value = false
+    await initCropBox(showImage.value)
+    // 讓手機轉圈圈停止後 不要立刻觸發到按鈕
+    await new Promise((res) => setTimeout(res, 500))
+    isCropping.value = false
+  }
+  img.src = showImage.value
+}
+
+// 裁切圖檔
+const cropImagePromise = () => {
+  return new Promise<string>((res) => {
+    if (isCropping.value) return
+    isCropping.value = true
+    isLoading.value = true
+
+    const img = new Image()
+    let imageWidth
+    let imageHeight
+    img.onload = async () => {
+      // 1. 建立canvas元素
+      const canvas = document.createElement('canvas')
+      const ctx = canvas.getContext('2d')
+      if (!ctx || !showImageRef.value || !cropBoxRef.value) return
+
+      // 2. 取得目前準備被裁切的圖檔大小
+      imageWidth = img.naturalWidth
+      imageHeight = img.naturalHeight
+      // console.log('原始寬度:', imageWidth)
+      // console.log('原始高度:', imageHeight)
+
+      if (!imageWidth || !imageHeight) return
+
+      // 3. showImage容器 在viewport的大小位置
+      const showImageRect = showImageRef.value.getBoundingClientRect()
+      // console.log('>>>>showImageRect: ', showImageRect)
+
+      // 4. 裁切目標區域 在viewport的大小位置
+      const cropBoxRefRect = cropBoxRef.value.getBoundingClientRect()
+      // console.log('>>>>cropBoxRefRect: ', cropBoxRefRect)
+
+      // 5.
+      // 計算 真實檔案大小 和 showImageRect 的比例
+      const realAndShowWidthRatio = imageWidth / showImageRect.width
+      const realAndShowHeightRatio = imageHeight / showImageRect.height
+      // 計算 cropBox 在 imageRect 內的相對座標 換算成實際寬高
+      const sx = (cropBoxRefRect.left - showImageRect.left) * realAndShowWidthRatio
+      const sy = (cropBoxRefRect.top - showImageRect.top) * realAndShowHeightRatio
+      const sw = cropBoxRefRect.width * realAndShowWidthRatio
+      const sh = cropBoxRefRect.height * realAndShowHeightRatio
+
+      // 設定畫布寬高 同 裁切後實際寬高
+      canvas.width = sw
+      canvas.height = sh
+
+      // 擷取  畫面指定區域
+      ctx.drawImage(
+        showImageRef.value, // 原始影像
+        sx, // 來源裁切區域（相對原始影像）
+        sy,
+        sw,
+        sh,
+        0, // 畫到新 canvas 的位置與大小
+        0,
+        sw,
+        sh,
+      )
+      // console.log('>>>drawImage: ', sx, sy, sw, sh)
+      const image = canvas.toDataURL('image/jpeg')
+
+      // isLoading.value = false
+      // showStartCrop.value = false
+      // await initCropBox(showImage.value)
+      // 讓手機轉圈圈停止後 不要立刻觸發到按鈕
+      await new Promise((res) => setTimeout(res, 500))
+      isCropping.value = false
+
+      res(image)
+    }
+    img.src = showImage.value
+  })
+}
+
+// const startCrop = async () => {
+//   await initCropBox(showImage.value)
+//   showStartCrop.value = true
+// }
+
+// const resetImage = async () => {
+//   showImage.value = srcImage.value
+//   showStartCrop.value = false
+//   initCropBox(showImage.value)
+// }
+
+// 初始裁切框
+async function initCropBox(image: string) {
+  console.log('[2025.11.06] enter initCropBox')
+  await waitForScrollToTop() // 讓畫面重新置頂
+  // await new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))
+  console.log('[2025.11.06] initCropBox waitForScrollToTop done')
+  console.log(`[2025.11.06] onMounted 3>>> imageContainerRef : L:${imageContainerRef.value?.offsetLeft}, T:${imageContainerRef.value?.offsetTop}, W:${imageContainerRef.value?.offsetWidth}, H:${imageContainerRef.value?.offsetHeight}`)
+  console.log(`[2025.11.06] onMounted 3>>> showImageRef :      L:${showImageRef.value?.offsetLeft}, T:${showImageRef.value?.offsetTop}, W:${showImageRef.value?.offsetWidth}, H:${showImageRef.value?.offsetHeight}`)
+  console.log(`[2025.11.06] onMounted 3>>> cropBoxRef :        L:${cropBoxRef.value?.offsetLeft}, T:${cropBoxRef.value?.offsetTop}, W:${cropBoxRef.value?.offsetWidth}, H:${cropBoxRef.value?.offsetHeight}`)
+  console.log(`[2025.11.06] onMounted 3>>> cropImgRef :        L:${cropImgRef.value?.offsetLeft}, T:${cropImgRef.value?.offsetTop}, W:${cropImgRef.value?.offsetWidth}, H:${cropImgRef.value?.offsetHeight}`)
+  // await new Promise(r=>setTimeout(()=>{console.log('timeout done');r('')},timeout))
+  // 調整內容高度
+  adjustContentHeight()
+  console.log('[2025.11.06] initCropBox adjustContentHeight done')
+  console.log(`[2025.11.06] onMounted 4>>> imageContainerRef : L:${imageContainerRef.value?.offsetLeft}, T:${imageContainerRef.value?.offsetTop}, W:${imageContainerRef.value?.offsetWidth}, H:${imageContainerRef.value?.offsetHeight}`)
+  console.log(`[2025.11.06] onMounted 4>>> showImageRef :      L:${showImageRef.value?.offsetLeft}, T:${showImageRef.value?.offsetTop}, W:${showImageRef.value?.offsetWidth}, H:${showImageRef.value?.offsetHeight}`)
+  console.log(`[2025.11.06] onMounted 4>>> cropBoxRef :        L:${cropBoxRef.value?.offsetLeft}, T:${cropBoxRef.value?.offsetTop}, W:${cropBoxRef.value?.offsetWidth}, H:${cropBoxRef.value?.offsetHeight}`)
+  console.log(`[2025.11.06] onMounted 4>>> cropImgRef :        L:${cropImgRef.value?.offsetLeft}, T:${cropImgRef.value?.offsetTop}, W:${cropImgRef.value?.offsetWidth}, H:${cropImgRef.value?.offsetHeight}`)
+  // await new Promise(r=>setTimeout(()=>{console.log('timeout done');r('')},timeout))
+
+  showImage.value = await waitForImageLoad(image) // way1: 等待圖片載入 重設圖片容器寬高
+  // showImage.value = srcImage.value //way2:直接assign => 要再設定width height
+  console.log('[2025.11.06] initCropBox waitForImageLoad done')
+  console.log(`[2025.11.06] onMounted 5>>> imageContainerRef : L:${imageContainerRef.value?.offsetLeft}, T:${imageContainerRef.value?.offsetTop}, W:${imageContainerRef.value?.offsetWidth}, H:${imageContainerRef.value?.offsetHeight}`)
+  console.log(`[2025.11.06] onMounted 5>>> showImageRef :      L:${showImageRef.value?.offsetLeft}, T:${showImageRef.value?.offsetTop}, W:${showImageRef.value?.offsetWidth}, H:${showImageRef.value?.offsetHeight}`)
+  console.log(`[2025.11.06] onMounted 5>>> cropBoxRef :        L:${cropBoxRef.value?.offsetLeft}, T:${cropBoxRef.value?.offsetTop}, W:${cropBoxRef.value?.offsetWidth}, H:${cropBoxRef.value?.offsetHeight}`)
+  console.log(`[2025.11.06] onMounted 5>>> cropImgRef :        L:${cropImgRef.value?.offsetLeft}, T:${cropImgRef.value?.offsetTop}, W:${cropImgRef.value?.offsetWidth}, H:${cropImgRef.value?.offsetHeight}`)
+  // await new Promise(r=>setTimeout(()=>{console.log('timeout done');r('')},timeout))
+
+  await nextTick() // 等待渲染
+  // await new Promise(r => requestAnimationFrame(r))
+  console.log('[2025.11.06] initCropBox  nextTick done')
+  console.log(`[2025.11.06] onMounted 6>>> imageContainerRef : L:${imageContainerRef.value?.offsetLeft}, T:${imageContainerRef.value?.offsetTop}, W:${imageContainerRef.value?.offsetWidth}, H:${imageContainerRef.value?.offsetHeight}`)
+  console.log(`[2025.11.06] onMounted 6>>> showImageRef :      L:${showImageRef.value?.offsetLeft}, T:${showImageRef.value?.offsetTop}, W:${showImageRef.value?.offsetWidth}, H:${showImageRef.value?.offsetHeight}`)
+  console.log(`[2025.11.06] onMounted 6>>> cropBoxRef :        L:${cropBoxRef.value?.offsetLeft}, T:${cropBoxRef.value?.offsetTop}, W:${cropBoxRef.value?.offsetWidth}, H:${cropBoxRef.value?.offsetHeight}`)
+  console.log(`[2025.11.06] onMounted 6>>> cropImgRef :        L:${cropImgRef.value?.offsetLeft}, T:${cropImgRef.value?.offsetTop}, W:${cropImgRef.value?.offsetWidth}, H:${cropImgRef.value?.offsetHeight}`)
+  // await new Promise(r=>setTimeout(()=>{console.log('timeout done');r('')},timeout))
+
+  await updateCropBoxSize() // 更新裁切框位置 
+  console.log('[2025.11.06] initCropBox updateCropBoxSize done')
+  console.log(`[2025.11.06] onMounted 7>>> imageContainerRef : L:${imageContainerRef.value?.offsetLeft}, T:${imageContainerRef.value?.offsetTop}, W:${imageContainerRef.value?.offsetWidth}, H:${imageContainerRef.value?.offsetHeight}`)
+  console.log(`[2025.11.06] onMounted 7>>> showImageRef :      L:${showImageRef.value?.offsetLeft}, T:${showImageRef.value?.offsetTop}, W:${showImageRef.value?.offsetWidth}, H:${showImageRef.value?.offsetHeight}`)
+  console.log(`[2025.11.06] onMounted 7>>> cropBoxRef :        L:${cropBoxRef.value?.offsetLeft}, T:${cropBoxRef.value?.offsetTop}, W:${cropBoxRef.value?.offsetWidth}, H:${cropBoxRef.value?.offsetHeight}`)
+  console.log(`[2025.11.06] onMounted 7>>> cropImgRef :        L:${cropImgRef.value?.offsetLeft}, T:${cropImgRef.value?.offsetTop}, W:${cropImgRef.value?.offsetWidth}, H:${cropImgRef.value?.offsetHeight}`)
+  // await new Promise(r=>setTimeout(()=>{console.log('timeout done');r('')},timeout))
+}
+
+// 旋轉圖檔
+const rotateImage = async (deg: number) => {
+  if (isCropping.value) return
+  isCropping.value = true
+  isLoading.value = true
+
+  degree += deg
+
+  const canvas = document.createElement('canvas')
+  const ctx = canvas.getContext('2d')
+
+  // 使用顯示中的圖檔
+  // const img = showImageRef.value
+
+  // 使用原始圖檔
+  const img = new Image()
+  img.src = srcImage.value
+
+  //   wait until image is loaded before using it
+  await img.decode().catch(() => {})
+
+  if (!ctx || !img) return
+
+  const rad = (degree * Math.PI) / 180 // 角度轉弧度
+  const cw = img.naturalWidth
+  const ch = img.naturalHeight
+
+  // // 計算旋轉後的畫布尺寸
+  const cos = Math.abs(Math.cos(rad))
+  const sin = Math.abs(Math.sin(rad))
+  const newWidth = cw * cos + ch * sin
+  const newHeight = cw * sin + ch * cos
+
+  canvas.width = newWidth
+  canvas.height = newHeight
+
+  // 將原點移到畫布中心
+  ctx.translate(newWidth / 2, newHeight / 2)
+  // 旋轉畫布
+  ctx.rotate(rad)
+  // 把圖片畫在旋轉後的畫布中心（偏移 - 寬高一半）
+  ctx.drawImage(img, -cw / 2, -ch / 2)
+
+  // 加了這段能夠立刻有spinner, 拿掉反而有空窗
+  await new Promise((res) => setTimeout(res, 50))
+
+  const src = canvas.toDataURL('image/jpeg')
+
+  await initCropBox(src)
+  isLoading.value = false
+
+  syncCropImage(cropBoxSize.left, cropBoxSize.top) // 更新裁切框圖片位置
+  // 讓手機轉圈圈停止後 不要立刻觸發到按鈕
+  await new Promise((res) => setTimeout(res, 500))
+  isCropping.value = false
+
+  // cleanup canvas
+  ctx.clearRect(0, 0, newWidth, newHeight)
+  canvas.width = canvas.height = 0
+
+}
+
+function onTouchStart(e: any) {
+  startX = e.touches[0].clientX
+  startY = e.touches[0].clientY
+}
+
+function onTouchMove(e: any) {
+  const deltaX = e.touches[0].clientX - startX
+  const deltaY = e.touches[0].clientY - startY
+
+  // Block pull-to-refresh
+  if (window.scrollY === 0 && deltaY > 0) {
+    e.preventDefault()
+  }
+
+  // Block swipe navigation (horizontal swipe)
+  if (Math.abs(deltaX) > 10) {
+    e.preventDefault()
+  }
+}
+
+function onEdgeBlockerTouchStart(e: any) {
+  e.preventDefault()
+}
+
+// 監聽參數 (Chrome使用)
+const touchOptions: AddEventListenerOptions = { passive: false }
+// 阻擋手機手勢refresh 和 swipe換頁
+function addBlockGestureListeners() {
+  document.addEventListener('touchstart', onTouchStart, touchOptions)
+  document.addEventListener('touchmove', onTouchMove, touchOptions)
+  document.querySelectorAll('.edge-blocker').forEach((el) => {
+    el.addEventListener('touchstart', onEdgeBlockerTouchStart, touchOptions)
+  })
+}
+// // 解除阻擋手機手勢refresh 和 swipe換頁
+function removeBlockGestureListeners() {
+  document.removeEventListener('touchstart', onTouchStart, touchOptions)
+  document.removeEventListener('touchmove', onTouchMove, touchOptions)
+  document.querySelectorAll('.edge-blocker').forEach((el) => {
+    el.removeEventListener('touchstart', onEdgeBlockerTouchStart, touchOptions)
+  })
+}
